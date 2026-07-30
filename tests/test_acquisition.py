@@ -14,8 +14,10 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from nanodla.acquisition import (  # noqa: E402
     compress_waveform,
     measure_waveform,
+    read_sigrok_binary,
     read_sigrok_csv,
 )
+from nanodla.recording import CsvRecorder  # noqa: E402
 
 
 def test_read_sigrok_csv(tmp_path: Path) -> None:
@@ -66,6 +68,25 @@ def test_read_sigrok_csv_with_frame_end(tmp_path: Path) -> None:
     assert channels["D0"].tolist() == [0, 1]
 
 
+def test_read_sigrok_packed_binary(tmp_path: Path) -> None:
+    capture = tmp_path / "capture.bin"
+    capture.write_bytes(
+        bytes([0b0000_0001, 0b0000_0010, 0b0000_0011])
+        + b"FRAME-END\nFRAME-BEGIN\n"
+    )
+
+    times, channels, samplerate = read_sigrok_binary(
+        capture,
+        ["D0", "D1"],
+        expected_samples=3,
+    )
+
+    assert samplerate == 24_000_000
+    assert channels["D0"].tolist() == [1, 0, 1]
+    assert channels["D1"].tolist() == [0, 1, 1]
+    assert times[-1] == 2 / 24_000_000
+
+
 def test_measure_square_wave() -> None:
     states = np.tile(np.array([0, 0, 1, 1], dtype=np.uint8), 20)
     metrics = measure_waveform(states, samplerate_hz=4000)
@@ -90,3 +111,35 @@ def test_compress_marks_dense_signal() -> None:
 
     assert trace.dense is True
     assert trace.edge_times_s.size == 10
+
+
+def test_csv_recorder_writes_complete_session(tmp_path: Path) -> None:
+    output = tmp_path / "session.csv"
+    recorder = CsvRecorder(output, ["D0", "D1"])
+    recorder.append(
+        0,
+        0.0,
+        4.0,
+        {
+            "D0": np.array([0, 1, 0], dtype=np.uint8),
+            "D1": np.array([1, 1, 0], dtype=np.uint8),
+        },
+    )
+    recorder.append(
+        1,
+        1.0,
+        4.0,
+        {
+            "D0": np.array([1, 1], dtype=np.uint8),
+            "D1": np.array([0, 1], dtype=np.uint8),
+        },
+    )
+
+    stats = recorder.close()
+    lines = output.read_text(encoding="utf-8").splitlines()
+
+    assert stats.frame_count == 2
+    assert stats.row_count == 5
+    assert lines[4] == "frame,session_time_s,sample_time_s,D0,D1"
+    assert lines[5] == "0,0.000000000,0.000000000,0,1"
+    assert lines[-1] == "1,1.250000000,0.250000000,1,1"

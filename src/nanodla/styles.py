@@ -126,6 +126,12 @@ QLabel#errorStatus {
     color: #FF7C86;
     font-size: 11px;
 }
+QLabel#recordStatus {
+    color: #4DE3A6;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0 6px;
+}
 QToolTip {
     background: #101A17;
     color: #E3ECE8;

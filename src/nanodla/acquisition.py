@@ -55,6 +55,7 @@ class CaptureFrame:
     metrics: dict[str, ChannelMetrics]
     sample_count: int
     acquisition_seconds: float
+    raw_states: dict[str, np.ndarray] | None = None
 
 
 class CaptureCancelled(RuntimeError):
@@ -203,6 +204,45 @@ def read_sigrok_csv(path: Path) -> tuple[np.ndarray, dict[str, np.ndarray], floa
     return times_s, channels, samplerate_hz
 
 
+def read_sigrok_binary(
+    path: Path,
+    channels: list[str],
+    *,
+    expected_samples: int | None = None,
+    samplerate_hz: float = SAMPLERATE_HZ,
+) -> tuple[np.ndarray, dict[str, np.ndarray], float]:
+    """讀取 fx2lafw packed binary；每個 sample 以一個 byte 保存 D0–D7。"""
+
+    payload = path.read_bytes()
+    marker_offsets = [
+        offset
+        for marker in (b"FRAME-END", b"FRAME-BEGIN")
+        if (offset := payload.find(marker)) >= 0
+    ]
+    sample_bytes = payload[: min(marker_offsets)] if marker_offsets else payload
+    packed = np.frombuffer(sample_bytes, dtype=np.uint8)
+    if packed.size == 0:
+        raise ValueError("邏輯分析儀沒有回傳 binary sample。")
+    if expected_samples is not None and packed.size != expected_samples:
+        raise ValueError(
+            f"擷取資料不完整：預期 {expected_samples} samples，"
+            f"實際收到 {packed.size}。"
+        )
+
+    states_by_channel: dict[str, np.ndarray] = {}
+    for channel in channels:
+        match = re.fullmatch(r"D([0-7])", channel)
+        if match is None:
+            raise ValueError(f"不支援的 fx2lafw channel：{channel}")
+        bit_index = int(match.group(1))
+        states_by_channel[channel] = ((packed >> bit_index) & 1).astype(
+            np.uint8, copy=False
+        )
+
+    times_s = np.arange(packed.size, dtype=np.float64) / samplerate_hz
+    return times_s, states_by_channel, samplerate_hz
+
+
 def measure_waveform(states: np.ndarray, samplerate_hz: float) -> ChannelMetrics:
     """由 sample 計算 frequency、duty 與 edge count。"""
 
@@ -259,6 +299,8 @@ class SigrokAcquisition:
         channels: list[str],
         duration_s: float,
         stop_event: Event,
+        *,
+        include_raw: bool = False,
     ) -> CaptureFrame:
         if not channels:
             raise ValueError("至少要啟用一個 channel。")
@@ -266,7 +308,7 @@ class SigrokAcquisition:
         started = time.perf_counter()
 
         with tempfile.TemporaryDirectory(prefix="nanodla_studio_") as temp_dir:
-            output_path = Path(temp_dir) / "frame.csv"
+            output_path = Path(temp_dir) / "frame.bin"
             command = [
                 str(self.sigrok_cli),
                 "--driver",
@@ -278,7 +320,7 @@ class SigrokAcquisition:
                 "--channels",
                 ",".join(channels),
                 "--output-format",
-                "csv",
+                "binary",
                 "--output-file",
                 str(output_path),
             ]
@@ -309,8 +351,10 @@ class SigrokAcquisition:
                         detail
                         or "無法開啟邏輯分析儀；請確認 driver 並關閉 PulseView。"
                     )
-                times_s, states_by_channel, actual_samplerate_hz = read_sigrok_csv(
-                    output_path
+                times_s, states_by_channel, actual_samplerate_hz = read_sigrok_binary(
+                    output_path,
+                    channels,
+                    expected_samples=sample_count,
                 )
             finally:
                 self._active_process = None
@@ -335,4 +379,5 @@ class SigrokAcquisition:
             metrics=metrics,
             sample_count=int(times_s.size),
             acquisition_seconds=time.perf_counter() - started,
+            raw_states=states_by_channel if include_raw else None,
         )

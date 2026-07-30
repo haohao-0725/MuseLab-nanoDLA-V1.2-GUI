@@ -25,6 +25,12 @@ def main() -> int:
     app.setStyleSheet(APP_STYLESHEET)
     window = MainWindow()
     window.resize(1280, 760)
+    for channel, checkbox in window.channel_checks.items():
+        checkbox.setChecked(channel in ("D0", "D1"))
+    window.time_unit.setCurrentText("ms")
+    window.time_value.setValue(5.0)
+    window.refresh_value.setValue(12.0)
+    window.record_checkbox.setChecked(False)
     window.show()
 
     def start_capture() -> None:

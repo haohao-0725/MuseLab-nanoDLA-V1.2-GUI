@@ -103,21 +103,26 @@ class WaveformWidget(QWidget):
             )
             metrics = frame.metrics.get(channel)
             if metrics is not None:
-                painter.setPen(QColor("#82918C"))
-                painter.setFont(QFont("Bahnschrift", 8))
-                metric_text = (
-                    f"{self._frequency_text(metrics.frequency_hz)}   "
-                    f"{metrics.duty_percent:.1f}%"
+                metric_height = min(32.0, max(24.0, lane_height - 8.0))
+                metric_box = QRectF(
+                    plot.right() - 214,
+                    lane_top + 4,
+                    204,
+                    metric_height,
                 )
+                painter.fillRect(metric_box, QColor("#08100E"))
+                painter.setPen(QColor("#DCE8E3"))
+                painter.setFont(QFont("Bahnschrift SemiBold", 11))
                 painter.drawText(
                     QRectF(
-                        plot.right() - 190,
-                        lane_top + 5,
-                        180,
-                        min(20, lane_height - 4),
+                        metric_box.left() + 8,
+                        metric_box.top(),
+                        metric_box.width() - 16,
+                        metric_box.height(),
                     ),
                     Qt.AlignRight | Qt.AlignVCenter,
-                    metric_text,
+                    f"{self._frequency_text(metrics.frequency_hz)}"
+                    f"    ·    {metrics.duty_percent:.1f}%",
                 )
         self._draw_axis(painter, plot, frame.duration_s)
 

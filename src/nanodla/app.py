@@ -6,6 +6,7 @@ import math
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from threading import Event
 
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -38,6 +40,7 @@ from .acquisition import (
 )
 from .styles import APP_STYLESHEET
 from .waveform_widget import WaveformWidget
+from .recording import CsvRecorder, RecordingStats
 
 
 CHANNELS = [f"D{index}" for index in range(8)]
@@ -63,6 +66,7 @@ class AcquisitionWorker(QObject):
     """在獨立 QThread 中連續擷取。"""
 
     frame_ready = Signal(object)
+    recording_complete = Signal(object)
     error = Signal(str)
     finished = Signal()
 
@@ -71,33 +75,60 @@ class AcquisitionWorker(QObject):
         channels: list[str],
         duration_s: float,
         target_refresh_hz: float,
+        recording_path: Path | None,
     ) -> None:
         super().__init__()
         self.channels = channels
         self.duration_s = duration_s
         self.target_refresh_hz = target_refresh_hz
+        self.recording_path = recording_path
         self.stop_event = Event()
         self.acquisition: SigrokAcquisition | None = None
 
     @Slot()
     def run(self) -> None:
+        recorder: CsvRecorder | None = None
+        pending_error: Exception | None = None
         try:
             self.acquisition = SigrokAcquisition()
+            if self.recording_path is not None:
+                recorder = CsvRecorder(self.recording_path, self.channels)
             target_period = 1.0 / self.target_refresh_hz
+            session_started = time.perf_counter()
+            frame_index = 0
             while not self.stop_event.is_set():
                 loop_started = time.perf_counter()
                 frame = self.acquisition.capture(
-                    self.channels, self.duration_s, self.stop_event
+                    self.channels,
+                    self.duration_s,
+                    self.stop_event,
+                    include_raw=recorder is not None,
                 )
+                if recorder is not None:
+                    assert frame.raw_states is not None
+                    recorder.append(
+                        frame_index,
+                        loop_started - session_started,
+                        frame.samplerate_hz,
+                        frame.raw_states,
+                    )
                 self.frame_ready.emit(frame)
+                frame_index += 1
                 remaining = target_period - (time.perf_counter() - loop_started)
                 if remaining > 0:
                     self.stop_event.wait(remaining)
         except CaptureCancelled:
             pass
         except Exception as error:  # GUI 邊界統一轉成可讀訊息。
-            self.error.emit(str(error))
+            pending_error = error
         finally:
+            if recorder is not None:
+                try:
+                    self.recording_complete.emit(recorder.close())
+                except Exception as error:
+                    pending_error = pending_error or error
+            if pending_error is not None:
+                self.error.emit(str(pending_error))
             self.finished.emit()
 
     def stop(self) -> None:
@@ -129,6 +160,7 @@ class MainWindow(QMainWindow):
         self.frame_counter = 0
         self.frame_clock = time.perf_counter()
         self.actual_refresh_hz = math.nan
+        self.recording_path: Path | None = None
         self.color_values = {
             channel: str(self.settings.value(f"color/{channel}", DEFAULT_COLORS[index]))
             for index, channel in enumerate(CHANNELS)
@@ -168,8 +200,12 @@ class MainWindow(QMainWindow):
         self.error_status = QLabel("")
         self.error_status.setObjectName("errorStatus")
         self.error_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.record_status = QLabel("")
+        self.record_status.setObjectName("recordStatus")
+        self.record_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         footer.addWidget(self.footer_status)
         footer.addStretch(1)
+        footer.addWidget(self.record_status)
         footer.addWidget(self.error_status)
         content_layout.addLayout(footer)
         body.addWidget(content, 1)
@@ -262,21 +298,30 @@ class MainWindow(QMainWindow):
         time_row.addWidget(self.time_unit)
         layout.addLayout(time_row)
 
-        refresh_label = QLabel("GUI target refresh")
+        refresh_label = QLabel("GUI target refresh (max 60 Hz)")
         refresh_label.setObjectName("hint")
         layout.addWidget(refresh_label)
         self.refresh_value = QDoubleSpinBox()
         self.refresh_value.setDecimals(1)
-        self.refresh_value.setRange(0.5, 20.0)
+        self.refresh_value.setRange(0.5, 60.0)
         self.refresh_value.setValue(5.0)
-        self.refresh_value.setSingleStep(0.5)
+        self.refresh_value.setSingleStep(1.0)
         self.refresh_value.setSuffix(" Hz")
         layout.addWidget(self.refresh_value)
 
-        note = QLabel("Settings lock while reading.\nActual refresh may be lower.")
+        note = QLabel("Target only — actual fps depends on\nUSB, time window and disk speed.")
         note.setObjectName("hint")
         note.setWordWrap(True)
         layout.addWidget(note)
+
+        self.record_checkbox = QCheckBox("Record raw CSV")
+        self.record_checkbox.setToolTip(
+            "Choose a CSV path when reading starts; recording ends when reading stops."
+        )
+        layout.addWidget(self.record_checkbox)
+        record_hint = QLabel("Raw CSV can grow very quickly.")
+        record_hint.setObjectName("hint")
+        layout.addWidget(record_hint)
         layout.addItem(QSpacerItem(1, 1, QSizePolicy.Minimum, QSizePolicy.Expanding))
 
         self.read_button = QPushButton("●  READING OFF")
@@ -304,6 +349,9 @@ class MainWindow(QMainWindow):
         self.refresh_value.setValue(
             float(self.settings.value("view/refresh_hz", 5.0))
         )
+        self.record_checkbox.setChecked(
+            self.settings.value("record/enabled", False, type=bool)
+        )
 
     def _save_settings(self) -> None:
         for channel, checkbox in self.channel_checks.items():
@@ -312,6 +360,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("view/time_value", self.time_value.value())
         self.settings.setValue("view/time_unit", self.time_unit.currentText())
         self.settings.setValue("view/refresh_hz", self.refresh_value.value())
+        self.settings.setValue("record/enabled", self.record_checkbox.isChecked())
         self.settings.sync()
 
     def _selected_channels(self) -> list[str]:
@@ -384,6 +433,7 @@ class MainWindow(QMainWindow):
         self.time_value.setEnabled(enabled)
         self.time_unit.setEnabled(enabled)
         self.refresh_value.setEnabled(enabled)
+        self.record_checkbox.setEnabled(enabled)
 
     @Slot(bool)
     def _toggle_reading(self, enabled: bool) -> None:
@@ -402,13 +452,38 @@ class MainWindow(QMainWindow):
         if self.worker_thread is not None:
             return
 
+        recording_path: Path | None = None
+        if self.record_checkbox.isChecked():
+            default_name = (
+                "nanoDLA_"
+                + datetime.now().strftime("%Y%m%d_%H%M%S")
+                + ".csv"
+            )
+            initial_path = Path.home() / "Documents" / default_name
+            chosen_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save nanoDLA CSV session",
+                str(initial_path),
+                "CSV files (*.csv)",
+            )
+            if not chosen_path:
+                self._reset_read_button()
+                return
+            recording_path = Path(chosen_path)
+            if recording_path.suffix.lower() != ".csv":
+                recording_path = recording_path.with_suffix(".csv")
+
         self._save_settings()
+        self.recording_path = recording_path
         self.is_reading = True
         self.scan_timer.stop()
         self._set_controls_enabled(False)
         self.read_button.setEnabled(True)
         self.read_button.setText("●  READING ON")
         self.error_status.setText("")
+        self.record_status.setText(
+            f"● REC  {recording_path.name}" if recording_path else ""
+        )
         self.waveform.clear_frame("ACQUIRING…")
         self.footer_status.setText("24 MS/s · acquiring first frame")
         self.frame_counter = 0
@@ -419,10 +494,12 @@ class MainWindow(QMainWindow):
             channels,
             self._duration_seconds(),
             self.refresh_value.value(),
+            recording_path,
         )
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
         self.worker.frame_ready.connect(self._handle_frame)
+        self.worker.recording_complete.connect(self._handle_recording_complete)
         self.worker.error.connect(self._handle_capture_error)
         self.worker.finished.connect(self._worker_finished)
         self.worker.finished.connect(self.worker_thread.quit)
@@ -431,7 +508,12 @@ class MainWindow(QMainWindow):
 
     def _stop_reading(self) -> None:
         if self.worker is not None:
-            self.footer_status.setText("24 MS/s · stopping")
+            status = (
+                "24 MS/s · stopping and flushing CSV"
+                if self.recording_path is not None
+                else "24 MS/s · stopping"
+            )
+            self.footer_status.setText(status)
             self.worker.stop()
         elif self.is_reading:
             self._worker_finished()
@@ -462,6 +544,20 @@ class MainWindow(QMainWindow):
         self._set_connection(False)
         self.waveform.clear_frame("ACQUISITION STOPPED")
 
+    @Slot(object)
+    def _handle_recording_complete(self, stats: RecordingStats) -> None:
+        size_mb = stats.bytes_written / (1024 * 1024)
+        self.record_status.setText(
+            f"✓ CSV SAVED  {stats.path.name} · {size_mb:.1f} MB"
+        )
+        self.recording_path = None
+
+    def _reset_read_button(self) -> None:
+        self.read_button.blockSignals(True)
+        self.read_button.setChecked(False)
+        self.read_button.setText("●  READING OFF")
+        self.read_button.blockSignals(False)
+
     @staticmethod
     def _friendly_error(message: str) -> str:
         lowered = message.lower()
@@ -478,10 +574,8 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.worker_thread = None
         self.is_reading = False
-        self.read_button.blockSignals(True)
-        self.read_button.setChecked(False)
-        self.read_button.setText("●  READING OFF")
-        self.read_button.blockSignals(False)
+        self._reset_read_button()
+        self.recording_path = None
         self._set_controls_enabled(True)
         self._update_visible_channels()
         self.scan_timer.start()
@@ -542,9 +636,12 @@ class MainWindow(QMainWindow):
         self.scan_timer.stop()
         if self.worker is not None:
             self.worker.stop()
-        if self.worker_thread is not None:
+        if self.worker_thread is not None and self.worker_thread.isRunning():
             self.worker_thread.quit()
-            self.worker_thread.wait(2500)
+            if not self.worker_thread.wait(1000):
+                event.ignore()
+                QTimer.singleShot(250, self.close)
+                return
         self.executor.shutdown(wait=False, cancel_futures=True)
         event.accept()
 
