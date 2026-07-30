@@ -1,0 +1,22 @@
+nanoDLA Studio — 快速開始
+=========================
+
+1. 開啟 drivers\README.md，依步驟用 Zadig 將 USB ID 1D50:608C 綁定為 WinUSB。
+2. 將 nanoDLA 直接接到電腦 USB port，待測電路必須與 nanoDLA 共地。
+3. 雙擊「nanoDLA Studio.exe」。
+4. 等待右上角變成 CONNECTED。
+5. 左側勾選 D0–D7，點色塊可更換顏色。
+6. 設定 Horizontal time 與 GUI target refresh。
+7. 按 READING OFF；顯示 READING ON 時即開始讀取。
+
+停止：再按一次 READING ON。
+
+若無法連線：
+- 關閉 PulseView 或其他邏輯分析儀程式。
+- 確認 Zadig 中 USB ID 是 1D50:608C、driver 是 WinUSB。
+- 不要經過 USB hub，並更換品質良好的 USB 線。
+
+重要：
+- 請交付整個「nanoDLA Studio」資料夾，不要只複製單一 EXE。
+- 取樣率固定為 24 MS/s；GUI 更新率不是取樣率。
+- 詳細說明、限制與授權資訊請看 README.md。

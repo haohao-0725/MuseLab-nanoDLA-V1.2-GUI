@@ -1,0 +1,563 @@
+"""nanoDLA Studio 主視窗。"""
+
+from __future__ import annotations
+
+import math
+import sys
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+
+from PySide6.QtCore import QObject, QSettings, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QCloseEvent, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QSizePolicy,
+    QSpacerItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__
+from .acquisition import (
+    CaptureCancelled,
+    CaptureFrame,
+    SigrokAcquisition,
+    resolve_sigrok_cli,
+    scan_logic_analyzer,
+)
+from .styles import APP_STYLESHEET
+from .waveform_widget import WaveformWidget
+
+
+CHANNELS = [f"D{index}" for index in range(8)]
+DEFAULT_COLORS = [
+    "#4DE3A6",
+    "#FFCB6B",
+    "#5CC8FF",
+    "#FF6B8A",
+    "#B79CFF",
+    "#FF9E64",
+    "#7FDBFF",
+    "#C3E88D",
+]
+
+
+class ScanBridge(QObject):
+    """將 executor callback 安全送回 Qt main thread。"""
+
+    result = Signal(bool, object, str)
+
+
+class AcquisitionWorker(QObject):
+    """在獨立 QThread 中連續擷取。"""
+
+    frame_ready = Signal(object)
+    error = Signal(str)
+    finished = Signal()
+
+    def __init__(
+        self,
+        channels: list[str],
+        duration_s: float,
+        target_refresh_hz: float,
+    ) -> None:
+        super().__init__()
+        self.channels = channels
+        self.duration_s = duration_s
+        self.target_refresh_hz = target_refresh_hz
+        self.stop_event = Event()
+        self.acquisition: SigrokAcquisition | None = None
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.acquisition = SigrokAcquisition()
+            target_period = 1.0 / self.target_refresh_hz
+            while not self.stop_event.is_set():
+                loop_started = time.perf_counter()
+                frame = self.acquisition.capture(
+                    self.channels, self.duration_s, self.stop_event
+                )
+                self.frame_ready.emit(frame)
+                remaining = target_period - (time.perf_counter() - loop_started)
+                if remaining > 0:
+                    self.stop_event.wait(remaining)
+        except CaptureCancelled:
+            pass
+        except Exception as error:  # GUI 邊界統一轉成可讀訊息。
+            self.error.emit(str(error))
+        finally:
+            self.finished.emit()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.acquisition is not None:
+            self.acquisition.cancel()
+
+
+class MainWindow(QMainWindow):
+    """主應用程式視窗。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"nanoDLA Studio {__version__}")
+        self.resize(1280, 760)
+        self.setMinimumSize(1030, 650)
+        self.settings = QSettings("PRPR Research", "nanoDLA Studio")
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="device-scan")
+        self.scan_bridge = ScanBridge()
+        self.scan_bridge.result.connect(self._apply_scan_result)
+        self.scan_future: Future | None = None
+        self.scan_timer = QTimer(self)
+        self.scan_timer.setInterval(2200)
+        self.scan_timer.timeout.connect(self._schedule_scan)
+
+        self.worker_thread: QThread | None = None
+        self.worker: AcquisitionWorker | None = None
+        self.is_reading = False
+        self.frame_counter = 0
+        self.frame_clock = time.perf_counter()
+        self.actual_refresh_hz = math.nan
+        self.color_values = {
+            channel: str(self.settings.value(f"color/{channel}", DEFAULT_COLORS[index]))
+            for index, channel in enumerate(CHANNELS)
+        }
+        self.channel_checks: dict[str, QCheckBox] = {}
+        self.color_buttons: dict[str, QPushButton] = {}
+
+        self._build_ui()
+        self._restore_settings()
+        self._update_visible_channels()
+        self._set_connection(False)
+        self.scan_timer.start()
+        QTimer.singleShot(100, self._schedule_scan)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(self._build_top_bar())
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self._build_side_panel())
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(22, 18, 22, 14)
+        content_layout.setSpacing(10)
+        self.waveform = WaveformWidget()
+        content_layout.addWidget(self.waveform, 1)
+
+        footer = QHBoxLayout()
+        self.footer_status = QLabel("24 MS/s · waiting for analyzer")
+        self.footer_status.setObjectName("footerStatus")
+        self.error_status = QLabel("")
+        self.error_status.setObjectName("errorStatus")
+        self.error_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        footer.addWidget(self.footer_status)
+        footer.addStretch(1)
+        footer.addWidget(self.error_status)
+        content_layout.addLayout(footer)
+        body.addWidget(content, 1)
+
+        body_holder = QWidget()
+        body_holder.setLayout(body)
+        root.addWidget(body_holder, 1)
+        self.setCentralWidget(central)
+
+        resource_root = (
+            Path(sys._MEIPASS)  # type: ignore[attr-defined]
+            if getattr(sys, "_MEIPASS", None)
+            else Path(__file__).resolve().parents[2]
+        )
+        icon_path = resource_root / "assets" / "nanodla.svg"
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+    def _build_top_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(22, 12, 22, 12)
+        layout.setSpacing(12)
+
+        mark = QLabel("DLA")
+        mark.setObjectName("brandMark")
+        brand = QLabel("nanoDLA STUDIO")
+        brand.setObjectName("brand")
+        layout.addWidget(mark)
+        layout.addWidget(brand)
+        layout.addStretch(1)
+
+        self.connection_pill = QLabel("●  DISCONNECTED")
+        self.connection_pill.setObjectName("connectionPill")
+        layout.addWidget(self.connection_pill)
+        return bar
+
+    def _build_side_panel(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("sidePanel")
+        panel.setFixedWidth(260)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(20, 20, 20, 18)
+        layout.setSpacing(10)
+
+        channels_title = QLabel("CHANNELS")
+        channels_title.setObjectName("sectionTitle")
+        layout.addWidget(channels_title)
+
+        for index, channel in enumerate(CHANNELS):
+            row = QHBoxLayout()
+            checkbox = QCheckBox(channel)
+            checkbox.setChecked(index < 2)
+            checkbox.toggled.connect(self._update_visible_channels)
+            color_button = QPushButton()
+            color_button.setObjectName("colorButton")
+            color_button.setToolTip(f"Select {channel} color")
+            color_button.clicked.connect(
+                lambda checked=False, name=channel: self._choose_color(name)
+            )
+            self.channel_checks[channel] = checkbox
+            self.color_buttons[channel] = color_button
+            self._apply_color_button(channel)
+            row.addWidget(checkbox)
+            row.addStretch(1)
+            row.addWidget(color_button)
+            layout.addLayout(row)
+
+        layout.addSpacing(12)
+        acquisition_title = QLabel("VIEW")
+        acquisition_title.setObjectName("sectionTitle")
+        layout.addWidget(acquisition_title)
+
+        time_label = QLabel("Horizontal time")
+        time_label.setObjectName("hint")
+        layout.addWidget(time_label)
+        time_row = QHBoxLayout()
+        self.time_value = QDoubleSpinBox()
+        self.time_value.setDecimals(2)
+        self.time_value.setRange(0.01, 100.0)
+        self.time_value.setValue(5.0)
+        self.time_value.setSingleStep(0.5)
+        self.time_unit = QComboBox()
+        self.time_unit.addItems(["µs", "ms"])
+        self.time_unit.setCurrentText("ms")
+        self._last_time_unit = "ms"
+        self.time_unit.currentTextChanged.connect(self._time_unit_changed)
+        time_row.addWidget(self.time_value, 1)
+        time_row.addWidget(self.time_unit)
+        layout.addLayout(time_row)
+
+        refresh_label = QLabel("GUI target refresh")
+        refresh_label.setObjectName("hint")
+        layout.addWidget(refresh_label)
+        self.refresh_value = QDoubleSpinBox()
+        self.refresh_value.setDecimals(1)
+        self.refresh_value.setRange(0.5, 20.0)
+        self.refresh_value.setValue(5.0)
+        self.refresh_value.setSingleStep(0.5)
+        self.refresh_value.setSuffix(" Hz")
+        layout.addWidget(self.refresh_value)
+
+        note = QLabel("Settings lock while reading.\nActual refresh may be lower.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layout.addItem(QSpacerItem(1, 1, QSizePolicy.Minimum, QSizePolicy.Expanding))
+
+        self.read_button = QPushButton("●  READING OFF")
+        self.read_button.setObjectName("readButton")
+        self.read_button.setCheckable(True)
+        self.read_button.toggled.connect(self._toggle_reading)
+        layout.addWidget(self.read_button)
+        return panel
+
+    def _restore_settings(self) -> None:
+        for index, channel in enumerate(CHANNELS):
+            default = index < 2
+            enabled = self.settings.value(
+                f"channel/{channel}", default, type=bool
+            )
+            self.channel_checks[channel].setChecked(enabled)
+        saved_unit = str(self.settings.value("view/time_unit", "ms"))
+        saved_unit = saved_unit if saved_unit in ("µs", "ms") else "ms"
+        self.time_unit.blockSignals(True)
+        self.time_unit.setCurrentText(saved_unit)
+        self.time_unit.blockSignals(False)
+        self._last_time_unit = saved_unit
+        self._configure_time_range(saved_unit)
+        self.time_value.setValue(float(self.settings.value("view/time_value", 5.0)))
+        self.refresh_value.setValue(
+            float(self.settings.value("view/refresh_hz", 5.0))
+        )
+
+    def _save_settings(self) -> None:
+        for channel, checkbox in self.channel_checks.items():
+            self.settings.setValue(f"channel/{channel}", checkbox.isChecked())
+            self.settings.setValue(f"color/{channel}", self.color_values[channel])
+        self.settings.setValue("view/time_value", self.time_value.value())
+        self.settings.setValue("view/time_unit", self.time_unit.currentText())
+        self.settings.setValue("view/refresh_hz", self.refresh_value.value())
+        self.settings.sync()
+
+    def _selected_channels(self) -> list[str]:
+        return [
+            channel
+            for channel in CHANNELS
+            if self.channel_checks[channel].isChecked()
+        ]
+
+    def _duration_seconds(self) -> float:
+        multiplier = 1e-6 if self.time_unit.currentText() == "µs" else 1e-3
+        return self.time_value.value() * multiplier
+
+    def _configure_time_range(self, unit: str) -> None:
+        if unit == "µs":
+            self.time_value.setDecimals(1)
+            self.time_value.setRange(10.0, 100_000.0)
+            self.time_value.setSingleStep(10.0)
+        else:
+            self.time_value.setDecimals(2)
+            self.time_value.setRange(0.01, 100.0)
+            self.time_value.setSingleStep(0.5)
+
+    @Slot(str)
+    def _time_unit_changed(self, unit: str) -> None:
+        old_multiplier = 1e-6 if self._last_time_unit == "µs" else 1e-3
+        new_multiplier = 1e-6 if unit == "µs" else 1e-3
+        duration_s = self.time_value.value() * old_multiplier
+        self._configure_time_range(unit)
+        self.time_value.setValue(duration_s / new_multiplier)
+        self._last_time_unit = unit
+
+    @Slot()
+    def _update_visible_channels(self) -> None:
+        if not hasattr(self, "waveform"):
+            return
+        selected = self._selected_channels()
+        colors = {
+            channel: QColor(self.color_values[channel]) for channel in selected
+        }
+        self.waveform.set_channels(selected, colors)
+        self.read_button.setEnabled(bool(selected) and not self.is_reading)
+
+    def _apply_color_button(self, channel: str) -> None:
+        color = QColor(self.color_values[channel])
+        text_color = "#07100C" if color.lightness() > 120 else "#F5F7F6"
+        self.color_buttons[channel].setStyleSheet(
+            "QPushButton {"
+            f"background: {color.name()}; color: {text_color}; "
+            f"border: 1px solid {color.lighter(135).name()};"
+            "}"
+        )
+
+    def _choose_color(self, channel: str) -> None:
+        chosen = QColorDialog.getColor(
+            QColor(self.color_values[channel]),
+            self,
+            f"Select {channel} color",
+        )
+        if not chosen.isValid():
+            return
+        self.color_values[channel] = chosen.name()
+        self._apply_color_button(channel)
+        self._update_visible_channels()
+        self.settings.setValue(f"color/{channel}", chosen.name())
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        for checkbox in self.channel_checks.values():
+            checkbox.setEnabled(enabled)
+        self.time_value.setEnabled(enabled)
+        self.time_unit.setEnabled(enabled)
+        self.refresh_value.setEnabled(enabled)
+
+    @Slot(bool)
+    def _toggle_reading(self, enabled: bool) -> None:
+        if enabled:
+            self._start_reading()
+        else:
+            self._stop_reading()
+
+    def _start_reading(self) -> None:
+        channels = self._selected_channels()
+        if not channels:
+            self.read_button.blockSignals(True)
+            self.read_button.setChecked(False)
+            self.read_button.blockSignals(False)
+            return
+        if self.worker_thread is not None:
+            return
+
+        self._save_settings()
+        self.is_reading = True
+        self.scan_timer.stop()
+        self._set_controls_enabled(False)
+        self.read_button.setEnabled(True)
+        self.read_button.setText("●  READING ON")
+        self.error_status.setText("")
+        self.waveform.clear_frame("ACQUIRING…")
+        self.footer_status.setText("24 MS/s · acquiring first frame")
+        self.frame_counter = 0
+        self.frame_clock = time.perf_counter()
+
+        self.worker_thread = QThread(self)
+        self.worker = AcquisitionWorker(
+            channels,
+            self._duration_seconds(),
+            self.refresh_value.value(),
+        )
+        self.worker.moveToThread(self.worker_thread)
+        self.worker_thread.started.connect(self.worker.run)
+        self.worker.frame_ready.connect(self._handle_frame)
+        self.worker.error.connect(self._handle_capture_error)
+        self.worker.finished.connect(self._worker_finished)
+        self.worker.finished.connect(self.worker_thread.quit)
+        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
+        self.worker_thread.start()
+
+    def _stop_reading(self) -> None:
+        if self.worker is not None:
+            self.footer_status.setText("24 MS/s · stopping")
+            self.worker.stop()
+        elif self.is_reading:
+            self._worker_finished()
+
+    @Slot(object)
+    def _handle_frame(self, frame: CaptureFrame) -> None:
+        self.waveform.set_frame(frame)
+        self._set_connection(True)
+        self.frame_counter += 1
+        elapsed = time.perf_counter() - self.frame_clock
+        if elapsed >= 0.8:
+            self.actual_refresh_hz = self.frame_counter / elapsed
+            self.frame_counter = 0
+            self.frame_clock = time.perf_counter()
+        refresh_text = (
+            f"{self.actual_refresh_hz:.1f} fps"
+            if math.isfinite(self.actual_refresh_hz)
+            else "measuring fps"
+        )
+        self.footer_status.setText(
+            f"{frame.samplerate_hz / 1e6:.0f} MS/s · "
+            f"{frame.sample_count:,} samples · {refresh_text}"
+        )
+
+    @Slot(str)
+    def _handle_capture_error(self, message: str) -> None:
+        self.error_status.setText(self._friendly_error(message))
+        self._set_connection(False)
+        self.waveform.clear_frame("ACQUISITION STOPPED")
+
+    @staticmethod
+    def _friendly_error(message: str) -> str:
+        lowered = message.lower()
+        if "cannot claim" in lowered or "failed to open" in lowered:
+            return "Analyzer busy — close PulseView and try again."
+        if "no devices found" in lowered:
+            return "Analyzer disconnected."
+        compact = " ".join(message.split())
+        return compact[:150] + ("…" if len(compact) > 150 else "")
+
+    @Slot()
+    def _worker_finished(self) -> None:
+        thread = self.worker_thread
+        self.worker = None
+        self.worker_thread = None
+        self.is_reading = False
+        self.read_button.blockSignals(True)
+        self.read_button.setChecked(False)
+        self.read_button.setText("●  READING OFF")
+        self.read_button.blockSignals(False)
+        self._set_controls_enabled(True)
+        self._update_visible_channels()
+        self.scan_timer.start()
+        QTimer.singleShot(100, self._schedule_scan)
+        if thread is not None and thread.isRunning():
+            thread.quit()
+
+    @Slot()
+    def _schedule_scan(self) -> None:
+        if self.is_reading:
+            return
+        if self.scan_future is not None and not self.scan_future.done():
+            return
+        try:
+            executable = resolve_sigrok_cli()
+        except FileNotFoundError as error:
+            self._apply_scan_result(False, [], str(error))
+            return
+        self.scan_future = self.executor.submit(scan_logic_analyzer, executable)
+        self.scan_future.add_done_callback(self._scan_completed)
+
+    def _scan_completed(self, future: Future) -> None:
+        try:
+            connected, channels, detail = future.result()
+        except Exception as error:
+            connected, channels, detail = False, [], str(error)
+        self.scan_bridge.result.emit(connected, channels, detail)
+
+    @Slot(bool, object, str)
+    def _apply_scan_result(
+        self, connected: bool, channels: list[str], detail: str
+    ) -> None:
+        del channels
+        self._set_connection(connected)
+        if connected:
+            self.error_status.setText("")
+            if not self.is_reading:
+                self.footer_status.setText("24 MS/s · analyzer ready")
+        elif not self.is_reading:
+            self.footer_status.setText("24 MS/s · waiting for analyzer")
+            if "sigrok-cli" in detail:
+                self.error_status.setText(detail)
+
+    def _set_connection(self, connected: bool) -> None:
+        if connected:
+            self.connection_pill.setText("●  CONNECTED")
+            self.connection_pill.setStyleSheet(
+                "color: #4DE3A6; border-color: #2D7258; background: #10231C;"
+            )
+        else:
+            self.connection_pill.setText("●  DISCONNECTED")
+            self.connection_pill.setStyleSheet(
+                "color: #7D8985; border-color: #2A3934; background: #111B18;"
+            )
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
+        self._save_settings()
+        self.scan_timer.stop()
+        if self.worker is not None:
+            self.worker.stop()
+        if self.worker_thread is not None:
+            self.worker_thread.quit()
+            self.worker_thread.wait(2500)
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        event.accept()
+
+
+def run() -> int:
+    """建立 QApplication 並執行 event loop。"""
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("nanoDLA Studio")
+    app.setOrganizationName("PRPR Research")
+    app.setApplicationVersion(__version__)
+    app.setStyle("Fusion")
+    app.setStyleSheet(APP_STYLESHEET)
+    window = MainWindow()
+    window.show()
+    return app.exec()
