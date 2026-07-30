@@ -31,9 +31,15 @@ class _RecordingFrame:
 class CsvRecorder:
     """以獨立 thread 寫 raw sample，避免阻塞 Qt 繪圖。"""
 
-    def __init__(self, path: Path, channels: list[str]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        channels: list[str],
+        samplerate_hz: float,
+    ) -> None:
         self.path = path
         self.channels = list(channels)
+        self.samplerate_hz = samplerate_hz
         self._queue: queue.Queue[_RecordingFrame | None] = queue.Queue(maxsize=2)
         self._thread = threading.Thread(
             target=self._writer_loop,
@@ -94,7 +100,7 @@ class CsvRecorder:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("w", encoding="utf-8", newline="") as stream:
                 stream.write("# nanoDLA Studio raw sample session\n")
-                stream.write("# samplerate_hz=24000000\n")
+                stream.write(f"# samplerate_hz={self.samplerate_hz:g}\n")
                 stream.write(f"# channels={','.join(self.channels)}\n")
                 stream.write(
                     "# note=Each frame is a separate USB capture; "

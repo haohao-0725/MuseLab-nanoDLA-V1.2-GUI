@@ -24,8 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
-    QSizePolicy,
-    QSpacerItem,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -34,13 +33,15 @@ from . import __version__
 from .acquisition import (
     CaptureCancelled,
     CaptureFrame,
+    DEFAULT_SAMPLERATE_HZ,
+    SAMPLERATE_OPTIONS,
     SigrokAcquisition,
     resolve_sigrok_cli,
     scan_logic_analyzer,
 )
+from .recording import CsvRecorder, RecordingStats
 from .styles import APP_STYLESHEET
 from .waveform_widget import WaveformWidget
-from .recording import CsvRecorder, RecordingStats
 
 
 CHANNELS = [f"D{index}" for index in range(8)]
@@ -75,12 +76,16 @@ class AcquisitionWorker(QObject):
         channels: list[str],
         duration_s: float,
         target_refresh_hz: float,
+        samplerate_hz: float,
+        trigger: str | None,
         recording_path: Path | None,
     ) -> None:
         super().__init__()
         self.channels = channels
         self.duration_s = duration_s
         self.target_refresh_hz = target_refresh_hz
+        self.samplerate_hz = samplerate_hz
+        self.trigger = trigger
         self.recording_path = recording_path
         self.stop_event = Event()
         self.acquisition: SigrokAcquisition | None = None
@@ -92,7 +97,11 @@ class AcquisitionWorker(QObject):
         try:
             self.acquisition = SigrokAcquisition()
             if self.recording_path is not None:
-                recorder = CsvRecorder(self.recording_path, self.channels)
+                recorder = CsvRecorder(
+                    self.recording_path,
+                    self.channels,
+                    self.samplerate_hz,
+                )
             target_period = 1.0 / self.target_refresh_hz
             session_started = time.perf_counter()
             frame_index = 0
@@ -102,6 +111,8 @@ class AcquisitionWorker(QObject):
                     self.channels,
                     self.duration_s,
                     self.stop_event,
+                    samplerate_hz=self.samplerate_hz,
+                    trigger=self.trigger,
                     include_raw=recorder is not None,
                 )
                 if recorder is not None:
@@ -195,7 +206,10 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.waveform, 1)
 
         footer = QHBoxLayout()
-        self.footer_status = QLabel("24 MS/s · waiting for analyzer")
+        self.footer_status = QLabel(
+            f"{self._format_samplerate(DEFAULT_SAMPLERATE_HZ)} · "
+            "waiting for analyzer"
+        )
         self.footer_status.setObjectName("footerStatus")
         self.error_status = QLabel("")
         self.error_status.setObjectName("errorStatus")
@@ -247,8 +261,19 @@ class MainWindow(QMainWindow):
     def _build_side_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("sidePanel")
-        panel.setFixedWidth(260)
-        layout = QVBoxLayout(panel)
+        panel.setFixedWidth(280)
+        outer_layout = QVBoxLayout(panel)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("sideScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("sideScrollContent")
+        layout = QVBoxLayout(scroll_content)
         layout.setContentsMargins(20, 20, 20, 18)
         layout.setSpacing(10)
 
@@ -276,9 +301,51 @@ class MainWindow(QMainWindow):
             layout.addLayout(row)
 
         layout.addSpacing(12)
-        acquisition_title = QLabel("VIEW")
+        acquisition_title = QLabel("ACQUISITION")
         acquisition_title.setObjectName("sectionTitle")
         layout.addWidget(acquisition_title)
+
+        samplerate_label = QLabel("Sample rate")
+        samplerate_label.setObjectName("hint")
+        layout.addWidget(samplerate_label)
+        self.samplerate_combo = QComboBox()
+        for label, samplerate_hz, _ in SAMPLERATE_OPTIONS:
+            self.samplerate_combo.addItem(label, samplerate_hz)
+        self.samplerate_combo.setCurrentIndex(
+            self.samplerate_combo.findData(DEFAULT_SAMPLERATE_HZ)
+        )
+        self.samplerate_combo.currentIndexChanged.connect(
+            self._update_capture_estimate
+        )
+        layout.addWidget(self.samplerate_combo)
+
+        trigger_label = QLabel("Edge trigger")
+        trigger_label.setObjectName("hint")
+        layout.addWidget(trigger_label)
+        trigger_row = QHBoxLayout()
+        self.trigger_mode = QComboBox()
+        self.trigger_mode.addItem("Free run", None)
+        self.trigger_mode.addItem("Rising ↑", "r")
+        self.trigger_mode.addItem("Falling ↓", "f")
+        self.trigger_mode.currentIndexChanged.connect(
+            self._update_trigger_controls
+        )
+        self.trigger_channel = QComboBox()
+        self.trigger_channel.addItems(CHANNELS)
+        self.trigger_channel.setEnabled(False)
+        trigger_row.addWidget(self.trigger_mode, 1)
+        trigger_row.addWidget(self.trigger_channel)
+        layout.addLayout(trigger_row)
+
+        self.capture_info = QLabel("")
+        self.capture_info.setObjectName("captureInfo")
+        self.capture_info.setWordWrap(True)
+        layout.addWidget(self.capture_info)
+
+        layout.addSpacing(12)
+        view_title = QLabel("VIEW & RECORD")
+        view_title.setObjectName("sectionTitle")
+        layout.addWidget(view_title)
 
         time_label = QLabel("Horizontal time")
         time_label.setObjectName("hint")
@@ -294,6 +361,7 @@ class MainWindow(QMainWindow):
         self.time_unit.setCurrentText("ms")
         self._last_time_unit = "ms"
         self.time_unit.currentTextChanged.connect(self._time_unit_changed)
+        self.time_value.valueChanged.connect(self._update_capture_estimate)
         time_row.addWidget(self.time_value, 1)
         time_row.addWidget(self.time_unit)
         layout.addLayout(time_row)
@@ -322,13 +390,23 @@ class MainWindow(QMainWindow):
         record_hint = QLabel("Raw CSV can grow very quickly.")
         record_hint.setObjectName("hint")
         layout.addWidget(record_hint)
-        layout.addItem(QSpacerItem(1, 1, QSizePolicy.Minimum, QSizePolicy.Expanding))
+        layout.addStretch(1)
 
+        scroll.setWidget(scroll_content)
+        outer_layout.addWidget(scroll, 1)
+
+        action_bar = QFrame()
+        action_bar.setObjectName("actionBar")
+        action_layout = QVBoxLayout(action_bar)
+        action_layout.setContentsMargins(20, 12, 20, 18)
         self.read_button = QPushButton("●  READING OFF")
         self.read_button.setObjectName("readButton")
         self.read_button.setCheckable(True)
         self.read_button.toggled.connect(self._toggle_reading)
-        layout.addWidget(self.read_button)
+        action_layout.addWidget(self.read_button)
+        outer_layout.addWidget(action_bar)
+
+        self._update_capture_estimate()
         return panel
 
     def _restore_settings(self) -> None:
@@ -349,9 +427,34 @@ class MainWindow(QMainWindow):
         self.refresh_value.setValue(
             float(self.settings.value("view/refresh_hz", 5.0))
         )
+        saved_samplerate = float(
+            self.settings.value(
+                "acquisition/samplerate_hz",
+                DEFAULT_SAMPLERATE_HZ,
+            )
+        )
+        samplerate_index = self.samplerate_combo.findData(saved_samplerate)
+        self.samplerate_combo.setCurrentIndex(
+            samplerate_index if samplerate_index >= 0 else
+            self.samplerate_combo.findData(DEFAULT_SAMPLERATE_HZ)
+        )
+        saved_trigger_mode = self.settings.value(
+            "acquisition/trigger_mode",
+            None,
+        )
+        trigger_index = self.trigger_mode.findData(saved_trigger_mode)
+        self.trigger_mode.setCurrentIndex(max(0, trigger_index))
+        saved_trigger_channel = str(
+            self.settings.value("acquisition/trigger_channel", "D0")
+        )
+        self.trigger_channel.setCurrentText(
+            saved_trigger_channel if saved_trigger_channel in CHANNELS else "D0"
+        )
         self.record_checkbox.setChecked(
             self.settings.value("record/enabled", False, type=bool)
         )
+        self._update_trigger_controls()
+        self._update_capture_estimate()
 
     def _save_settings(self) -> None:
         for channel, checkbox in self.channel_checks.items():
@@ -360,6 +463,18 @@ class MainWindow(QMainWindow):
         self.settings.setValue("view/time_value", self.time_value.value())
         self.settings.setValue("view/time_unit", self.time_unit.currentText())
         self.settings.setValue("view/refresh_hz", self.refresh_value.value())
+        self.settings.setValue(
+            "acquisition/samplerate_hz",
+            self._samplerate_hz(),
+        )
+        self.settings.setValue(
+            "acquisition/trigger_mode",
+            self.trigger_mode.currentData(),
+        )
+        self.settings.setValue(
+            "acquisition/trigger_channel",
+            self.trigger_channel.currentText(),
+        )
         self.settings.setValue("record/enabled", self.record_checkbox.isChecked())
         self.settings.sync()
 
@@ -373,6 +488,57 @@ class MainWindow(QMainWindow):
     def _duration_seconds(self) -> float:
         multiplier = 1e-6 if self.time_unit.currentText() == "µs" else 1e-3
         return self.time_value.value() * multiplier
+
+    def _samplerate_hz(self) -> float:
+        return float(self.samplerate_combo.currentData())
+
+    def _trigger_value(self) -> str | None:
+        edge = self.trigger_mode.currentData()
+        if edge is None:
+            return None
+        return f"{self.trigger_channel.currentText()}={edge}"
+
+    def _trigger_description(self) -> str:
+        edge = self.trigger_mode.currentData()
+        if edge is None:
+            return "free run"
+        direction = "rising" if edge == "r" else "falling"
+        return f"{self.trigger_channel.currentText()} {direction} edge"
+
+    @staticmethod
+    def _format_samplerate(samplerate_hz: float) -> str:
+        if samplerate_hz >= 1_000_000:
+            return f"{samplerate_hz / 1_000_000:g} MS/s"
+        return f"{samplerate_hz / 1_000:g} kS/s"
+
+    @staticmethod
+    def _format_resolution(seconds: float) -> str:
+        if seconds < 1e-6:
+            return f"{seconds * 1e9:.1f} ns"
+        if seconds < 1e-3:
+            return f"{seconds * 1e6:.1f} µs"
+        return f"{seconds * 1e3:.1f} ms"
+
+    @Slot()
+    def _update_capture_estimate(self) -> None:
+        if not hasattr(self, "capture_info"):
+            return
+        samplerate_hz = self._samplerate_hz()
+        sample_count = max(2, int(round(samplerate_hz * self._duration_seconds())))
+        resolution = self._format_resolution(1.0 / samplerate_hz)
+        kibibytes = sample_count / 1024
+        self.capture_info.setText(
+            f"{resolution} resolution\n"
+            f"{sample_count:,} samples · {kibibytes:,.1f} KiB/frame"
+        )
+
+    @Slot()
+    def _update_trigger_controls(self) -> None:
+        trigger_enabled = (
+            self.trigger_mode.currentData() is not None
+            and not self.is_reading
+        )
+        self.trigger_channel.setEnabled(trigger_enabled)
 
     def _configure_time_range(self, unit: str) -> None:
         if unit == "µs":
@@ -392,6 +558,7 @@ class MainWindow(QMainWindow):
         self._configure_time_range(unit)
         self.time_value.setValue(duration_s / new_multiplier)
         self._last_time_unit = unit
+        self._update_capture_estimate()
 
     @Slot()
     def _update_visible_channels(self) -> None:
@@ -434,6 +601,12 @@ class MainWindow(QMainWindow):
         self.time_unit.setEnabled(enabled)
         self.refresh_value.setEnabled(enabled)
         self.record_checkbox.setEnabled(enabled)
+        self.samplerate_combo.setEnabled(enabled)
+        self.trigger_mode.setEnabled(enabled)
+        if enabled:
+            self._update_trigger_controls()
+        else:
+            self.trigger_channel.setEnabled(False)
 
     @Slot(bool)
     def _toggle_reading(self, enabled: bool) -> None:
@@ -451,6 +624,17 @@ class MainWindow(QMainWindow):
             return
         if self.worker_thread is not None:
             return
+
+        samplerate_hz = self._samplerate_hz()
+        trigger = self._trigger_value()
+        if trigger is not None:
+            trigger_channel = trigger.split("=", 1)[0]
+            if trigger_channel not in channels:
+                self.error_status.setText(
+                    f"Enable {trigger_channel} before using it as the trigger."
+                )
+                self._reset_read_button()
+                return
 
         recording_path: Path | None = None
         if self.record_checkbox.isChecked():
@@ -484,8 +668,17 @@ class MainWindow(QMainWindow):
         self.record_status.setText(
             f"● REC  {recording_path.name}" if recording_path else ""
         )
-        self.waveform.clear_frame("ACQUIRING…")
-        self.footer_status.setText("24 MS/s · acquiring first frame")
+        waiting_text = (
+            f"waiting for {self._trigger_description()}"
+            if trigger is not None
+            else "acquiring first frame"
+        )
+        self.waveform.clear_frame(
+            "WAITING FOR TRIGGER" if trigger is not None else "ACQUIRING…"
+        )
+        self.footer_status.setText(
+            f"{self._format_samplerate(samplerate_hz)} · {waiting_text}"
+        )
         self.frame_counter = 0
         self.frame_clock = time.perf_counter()
 
@@ -494,6 +687,8 @@ class MainWindow(QMainWindow):
             channels,
             self._duration_seconds(),
             self.refresh_value.value(),
+            samplerate_hz,
+            trigger,
             recording_path,
         )
         self.worker.moveToThread(self.worker_thread)
@@ -508,10 +703,11 @@ class MainWindow(QMainWindow):
 
     def _stop_reading(self) -> None:
         if self.worker is not None:
+            samplerate = self._format_samplerate(self._samplerate_hz())
             status = (
-                "24 MS/s · stopping and flushing CSV"
+                f"{samplerate} · stopping and flushing CSV"
                 if self.recording_path is not None
-                else "24 MS/s · stopping"
+                else f"{samplerate} · stopping"
             )
             self.footer_status.setText(status)
             self.worker.stop()
@@ -534,7 +730,7 @@ class MainWindow(QMainWindow):
             else "measuring fps"
         )
         self.footer_status.setText(
-            f"{frame.samplerate_hz / 1e6:.0f} MS/s · "
+            f"{self._format_samplerate(frame.samplerate_hz)} · "
             f"{frame.sample_count:,} samples · {refresh_text}"
         )
 
@@ -613,9 +809,15 @@ class MainWindow(QMainWindow):
         if connected:
             self.error_status.setText("")
             if not self.is_reading:
-                self.footer_status.setText("24 MS/s · analyzer ready")
+                self.footer_status.setText(
+                    f"{self._format_samplerate(self._samplerate_hz())} · "
+                    "analyzer ready"
+                )
         elif not self.is_reading:
-            self.footer_status.setText("24 MS/s · waiting for analyzer")
+            self.footer_status.setText(
+                f"{self._format_samplerate(self._samplerate_hz())} · "
+                "waiting for analyzer"
+            )
             if "sigrok-cli" in detail:
                 self.error_status.setText(detail)
 

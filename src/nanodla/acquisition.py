@@ -17,8 +17,29 @@ from threading import Event
 import numpy as np
 
 
-SAMPLERATE_HZ = 24_000_000.0
-SAMPLERATE_ARGUMENT = "24m"
+DEFAULT_SAMPLERATE_HZ = 24_000_000.0
+SAMPLERATE_OPTIONS: tuple[tuple[str, float, str], ...] = (
+    ("20 kHz", 20_000.0, "20k"),
+    ("25 kHz", 25_000.0, "25k"),
+    ("50 kHz", 50_000.0, "50k"),
+    ("100 kHz", 100_000.0, "100k"),
+    ("200 kHz", 200_000.0, "200k"),
+    ("250 kHz", 250_000.0, "250k"),
+    ("500 kHz", 500_000.0, "500k"),
+    ("1 MHz", 1_000_000.0, "1m"),
+    ("2 MHz", 2_000_000.0, "2m"),
+    ("3 MHz", 3_000_000.0, "3m"),
+    ("4 MHz", 4_000_000.0, "4m"),
+    ("6 MHz", 6_000_000.0, "6m"),
+    ("8 MHz", 8_000_000.0, "8m"),
+    ("12 MHz", 12_000_000.0, "12m"),
+    ("16 MHz", 16_000_000.0, "16m"),
+    ("24 MHz", 24_000_000.0, "24m"),
+)
+SAMPLERATE_ARGUMENTS = {
+    samplerate_hz: argument
+    for _, samplerate_hz, argument in SAMPLERATE_OPTIONS
+}
 WINDOWS_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 CHANNEL_PATTERN = re.compile(r"with\s+\d+\s+channels?:\s*(.+)$", re.IGNORECASE)
 CSV_CHANNEL_PATTERN = re.compile(r"Channels \(\d+/\d+\):\s*(.+)", re.IGNORECASE)
@@ -209,7 +230,7 @@ def read_sigrok_binary(
     channels: list[str],
     *,
     expected_samples: int | None = None,
-    samplerate_hz: float = SAMPLERATE_HZ,
+    samplerate_hz: float = DEFAULT_SAMPLERATE_HZ,
 ) -> tuple[np.ndarray, dict[str, np.ndarray], float]:
     """讀取 fx2lafw packed binary；每個 sample 以一個 byte 保存 D0–D7。"""
 
@@ -300,11 +321,18 @@ class SigrokAcquisition:
         duration_s: float,
         stop_event: Event,
         *,
+        samplerate_hz: float = DEFAULT_SAMPLERATE_HZ,
+        trigger: str | None = None,
         include_raw: bool = False,
     ) -> CaptureFrame:
         if not channels:
             raise ValueError("至少要啟用一個 channel。")
-        sample_count = max(256, int(round(SAMPLERATE_HZ * duration_s)))
+        if samplerate_hz not in SAMPLERATE_ARGUMENTS:
+            raise ValueError(f"不支援的 sample rate：{samplerate_hz:g} Hz")
+        if trigger is not None and not re.fullmatch(r"D[0-7]=[rf]", trigger):
+            raise ValueError(f"不支援的 trigger 設定：{trigger}")
+
+        sample_count = max(2, int(round(samplerate_hz * duration_s)))
         started = time.perf_counter()
 
         with tempfile.TemporaryDirectory(prefix="nanodla_studio_") as temp_dir:
@@ -314,16 +342,22 @@ class SigrokAcquisition:
                 "--driver",
                 "fx2lafw",
                 "--config",
-                f"samplerate={SAMPLERATE_ARGUMENT}",
+                f"samplerate={SAMPLERATE_ARGUMENTS[samplerate_hz]}",
                 "--samples",
                 str(sample_count),
                 "--channels",
                 ",".join(channels),
-                "--output-format",
-                "binary",
-                "--output-file",
-                str(output_path),
             ]
+            if trigger is not None:
+                command.extend(["--triggers", trigger, "--wait-trigger"])
+            command.extend(
+                [
+                    "--output-format",
+                    "binary",
+                    "--output-file",
+                    str(output_path),
+                ]
+            )
             self._active_process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
@@ -355,6 +389,7 @@ class SigrokAcquisition:
                     output_path,
                     channels,
                     expected_samples=sample_count,
+                    samplerate_hz=samplerate_hz,
                 )
             finally:
                 self._active_process = None

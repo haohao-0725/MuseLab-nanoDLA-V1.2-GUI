@@ -39,6 +39,27 @@ QFrame#sidePanel {
     background: #0E1715;
     border-right: 1px solid #20312B;
 }
+QScrollArea#sideScroll, QWidget#sideScrollContent {
+    background: #0E1715;
+    border: none;
+}
+QScrollBar:vertical {
+    background: #0B1210;
+    width: 7px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background: #2B4038;
+    border-radius: 3px;
+    min-height: 28px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QFrame#actionBar {
+    background: #0E1715;
+    border-top: 1px solid #20312B;
+}
 QLabel#sectionTitle {
     color: #83918C;
     font-size: 10px;
@@ -47,6 +68,13 @@ QLabel#sectionTitle {
 }
 QLabel#hint {
     color: #65736F;
+    font-size: 11px;
+}
+QLabel#captureInfo {
+    color: #8BA89E;
+    background: #101D19;
+    border-left: 2px solid #3FB987;
+    padding: 8px 10px;
     font-size: 11px;
 }
 QCheckBox {

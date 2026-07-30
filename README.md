@@ -13,9 +13,10 @@ nanoDLA Studio 是給 Windows 使用的 8-channel 即時邏輯分析儀檢視器
 3. 開啟 `dist\nanoDLA Studio\nanoDLA Studio.exe`。
 4. 等待右上角狀態顯示 `CONNECTED`。
 5. 在左側勾選要顯示的 `D0–D7`，點色塊可自訂顏色。
-6. 設定時間窗與 GUI 目標更新率。
-7. 若要記錄資料，勾選 `Record raw CSV`。
-8. 按 `READING OFF`；若已勾選記錄，先選擇 CSV 路徑，再開始讀取。
+6. 選擇取樣率；需要等待特定訊號邊緣時，可設定觸發模式與 channel。
+7. 設定時間窗與 GUI 目標更新率。
+8. 若要記錄資料，勾選 `Record raw CSV`。
+9. 按 `READING OFF`；若已勾選記錄，先選擇 CSV 路徑，再開始讀取。
 
 > 24 MS/s 的取樣間隔為 41.67 ns。畫面更新率是 GUI 的目標值，不是邏輯分析儀
 > 的取樣率；實際更新率仍會受時間窗、啟用 channel 數、USB 與電腦效能限制。
@@ -24,6 +25,8 @@ nanoDLA Studio 是給 Windows 使用的 8-channel 即時邏輯分析儀檢視器
 
 - 上方只顯示邏輯分析儀連線狀態。
 - `D0–D7` 可個別啟用與選色。
+- 取樣率可選 `20 kS/s–24 MS/s`，並即時預估解析度與每幀資料量。
+- 支援 free run、上升緣與下降緣觸發；觸發 channel 必須同時啟用。
 - 時間窗可設為 `10 µs–100 ms`。
 - GUI 目標更新率可設為 `0.5–60 Hz`。
 - 單一 ON/OFF 按鈕控制是否讀取資料。
@@ -34,7 +37,7 @@ nanoDLA Studio 是給 Windows 使用的 8-channel 即時邏輯分析儀檢視器
 ## GUI 更新率
 
 `GUI target refresh` 是「最多希望多久更新一次畫面」，不是邏輯分析儀取樣率。
-取樣率固定為 24 MS/s。實際 fps 仍受以下項目限制：
+實際 fps 仍受以下項目限制：
 
 - 每幀都要啟動一次 `sigrok-cli` 並完成一筆 USB acquisition。
 - 時間窗越長，單幀 sample 越多。
@@ -43,6 +46,21 @@ nanoDLA Studio 是給 Windows 使用的 8-channel 即時邏輯分析儀檢視器
 v1.1 起改用 fx2lafw packed binary 擷取，不再先產生文字 CSV 才解析。本機以
 `D0,D1`、5 ms 視窗測試，平均約 10–11 fps；不同電腦與 USB 環境會不同。即使
 target 設為 60 Hz，程式也不會偽造額外 frame，footer 會顯示真正量到的 fps。
+
+## 取樣率與觸發
+
+`Sample rate` 控制邏輯分析儀每秒取得多少個 digital sample。高取樣率適合觀察高速
+訊號與窄脈波，但每幀資料較多；低取樣率適合慢速、長時間尺度訊號。左側資訊框會
+顯示目前的時間解析度、sample 數與 packed binary 的約略資料量。
+
+`Edge trigger` 可選：
+
+- `Free run`：持續擷取，不等待特定事件。
+- `Rising ↑`：等待指定 channel 的上升緣後擷取。
+- `Falling ↓`：等待指定 channel 的下降緣後擷取。
+
+使用 edge trigger 時，觸發 channel 必須在 `CHANNELS` 中勾選。等待觸發期間可直接按
+ON/OFF 停止，不會讓程式卡住。
 
 ## CSV session recording
 
@@ -60,18 +78,19 @@ frame,session_time_s,sample_time_s,D0,D1,...
 - `sample_time_s`：該 frame 內的 sample 時間。
 - 後續欄位：開始讀取時勾選的 channel raw 0/1。
 
-raw CSV 很大。24 MS/s 代表每個 channel 每毫秒有 24,000 samples；長時間記錄前
-請確認磁碟空間。啟用記錄也可能降低實際 GUI fps。
+CSV 前段 metadata 會保存本次選用的 `samplerate_hz`。raw CSV 很大；例如
+24 MS/s 代表每個 channel 每毫秒有 24,000 samples。長時間記錄前請確認磁碟空間，
+啟用記錄也可能降低實際 GUI fps。
 
 ## 使用限制
 
 - 目前擷取 backend 是 `fx2lafw`，適用 nanoDLA 與 sigrok 可辨識的相容 FX2
   8-channel 邏輯分析儀；它不是所有品牌邏輯分析儀的通用 driver。
-- 程式目前固定使用 24 MS/s。
+- 可選取樣率依 nanoDLA 實機能力限制為 `20 kS/s–24 MS/s`。
 - 若時間窗很長、channel 很多或訊號切換非常快，GUI 實際更新率可能低於設定值。
 - 同一時間只能有一個程式佔用裝置。使用 nanoDLA Studio 前請關閉 PulseView。
 - 每個 frame 是獨立的 USB capture；CSV 以 `session_time_s` 明確保留 frame 間隙，
-  不會把間隙偽裝成連續 24 MS/s 資料。
+  不會把間隙偽裝成連續資料。
 - 24 MHz、8-channel 已接近 FX2/USB 2.0 的頻寬上限。請避免 USB hub，並使用品質
   良好的 USB 線。
 - 這是數位邏輯檢視器，不會量測類比電壓、rise time、ringing 或 overshoot。

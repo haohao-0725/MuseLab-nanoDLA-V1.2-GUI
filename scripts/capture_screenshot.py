@@ -30,6 +30,10 @@ def main() -> int:
     window.time_unit.setCurrentText("ms")
     window.time_value.setValue(5.0)
     window.refresh_value.setValue(12.0)
+    window.samplerate_combo.setCurrentIndex(
+        window.samplerate_combo.findData(24_000_000.0)
+    )
+    window.trigger_mode.setCurrentIndex(0)
     window.record_checkbox.setChecked(False)
     window.show()
 

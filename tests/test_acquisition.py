@@ -87,6 +87,21 @@ def test_read_sigrok_packed_binary(tmp_path: Path) -> None:
     assert times[-1] == 2 / 24_000_000
 
 
+def test_read_sigrok_binary_uses_selected_samplerate(tmp_path: Path) -> None:
+    capture = tmp_path / "capture_1mhz.bin"
+    capture.write_bytes(bytes([0, 1, 0, 1]))
+
+    times, _, samplerate = read_sigrok_binary(
+        capture,
+        ["D0"],
+        expected_samples=4,
+        samplerate_hz=1_000_000,
+    )
+
+    assert samplerate == 1_000_000
+    assert times[-1] == 3e-6
+
+
 def test_measure_square_wave() -> None:
     states = np.tile(np.array([0, 0, 1, 1], dtype=np.uint8), 20)
     metrics = measure_waveform(states, samplerate_hz=4000)
@@ -115,7 +130,7 @@ def test_compress_marks_dense_signal() -> None:
 
 def test_csv_recorder_writes_complete_session(tmp_path: Path) -> None:
     output = tmp_path / "session.csv"
-    recorder = CsvRecorder(output, ["D0", "D1"])
+    recorder = CsvRecorder(output, ["D0", "D1"], 4.0)
     recorder.append(
         0,
         0.0,
@@ -140,6 +155,7 @@ def test_csv_recorder_writes_complete_session(tmp_path: Path) -> None:
 
     assert stats.frame_count == 2
     assert stats.row_count == 5
+    assert lines[1] == "# samplerate_hz=4"
     assert lines[4] == "frame,session_time_s,sample_time_s,D0,D1"
     assert lines[5] == "0,0.000000000,0.000000000,0,1"
     assert lines[-1] == "1,1.250000000,0.250000000,1,1"

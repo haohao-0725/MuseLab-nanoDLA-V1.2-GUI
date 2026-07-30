@@ -6,9 +6,11 @@ nanoDLA Studio — 快速開始
 3. 雙擊「nanoDLA Studio.exe」。
 4. 等待右上角變成 CONNECTED。
 5. 左側勾選 D0–D7，點色塊可更換顏色。
-6. 設定 Horizontal time 與 GUI target refresh（可設 0.5–60 Hz）。
-7. 若要存資料，勾選 Record raw CSV。
-8. 按 READING OFF；若有勾選記錄，先選擇 CSV 路徑，再開始讀取。
+6. 選擇 Sample rate（20 kS/s–24 MS/s）。
+7. 若需要觸發，選擇 Rising / Falling 與觸發 channel；否則使用 Free run。
+8. 設定 Horizontal time 與 GUI target refresh（可設 0.5–60 Hz）。
+9. 若要存資料，勾選 Record raw CSV。
+10. 按 READING OFF；若有勾選記錄，先選擇 CSV 路徑，再開始讀取。
 
 停止：再按一次 READING ON。啟用 CSV 時，程式會先把資料寫完再關檔。
 
@@ -19,6 +21,7 @@ nanoDLA Studio — 快速開始
 
 重要：
 - 請交付整個「nanoDLA Studio」資料夾，不要只複製單一 EXE。
-- 取樣率固定為 24 MS/s；GUI 更新率不是取樣率。
+- Edge trigger 的 channel 必須同時在 CHANNELS 中勾選。
+- Sample rate 是硬體取樣率；GUI target refresh 是畫面更新目標，兩者不同。
 - raw CSV 很大，長時間記錄前請先確認磁碟空間。
 - 詳細說明、限制與授權資訊請看 README.md。
