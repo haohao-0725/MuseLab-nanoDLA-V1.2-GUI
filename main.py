@@ -17,6 +17,16 @@ from nanodla.acquisition import SigrokAcquisition, scan_logic_analyzer  # noqa: 
 from nanodla.app import run  # noqa: E402
 
 
+def run_startup_test() -> int:
+    """驗證打包後的 Qt runtime 與 Windows platform plugin 可正常載入。"""
+
+    from PySide6.QtWidgets import QApplication
+
+    application = QApplication([sys.argv[0]])
+    application.processEvents()
+    return 0
+
+
 def run_self_test(output_path: Path) -> int:
     """供打包後驗證使用，不開啟 GUI。"""
 
@@ -43,6 +53,8 @@ def run_self_test(output_path: Path) -> int:
 
 
 if __name__ == "__main__":
+    if "--startup-test" in sys.argv:
+        raise SystemExit(run_startup_test())
     if "--self-test" in sys.argv:
         argument_index = sys.argv.index("--self-test")
         destination = (

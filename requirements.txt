@@ -1,2 +1,4 @@
 numpy>=1.26,<3
-PySide6>=6.7,<7
+# Release builds depend on this tested Qt runtime. Upgrade only after the
+# packaged --startup-test succeeds on supported Windows versions.
+PySide6==6.8.3
