@@ -6,6 +6,13 @@ nanoDLA Studio 是給 Windows 使用的 8-channel 即時邏輯分析儀檢視器
 
 ![nanoDLA Studio interface](docs/nanodla-studio.png)
 
+## 下載 Windows 版本
+
+不需要安裝 Python。請到 [GitHub Releases](https://github.com/haohao-0725/MuseLab-nanoDLA-V1.2-GUI/releases/latest)
+下載 `nanoDLA-Studio-v1.2.0-Windows-x64.zip`，完整解壓縮後，執行資料夾內的
+`nanoDLA Studio.exe`。請勿只取出 EXE，程式需要同一資料夾內的 `_internal`、
+`drivers` 與其他隨附檔案。
+
 ## 快速開始
 
 1. 依照 [`drivers/README.md`](drivers/README.md) 安裝 WinUSB driver。
